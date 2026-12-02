@@ -157,6 +157,21 @@ impl JudgeConfig {
             timeout: Duration::from_secs(60),
         }
     }
+
+    pub fn litellm(model: &str) -> Self {
+        Self {
+            kind: JudgeKind::OpenAICompat,
+            base_url: litellm_url(),
+            api_key: std::env::var("LITELLM_API_KEY").ok(),
+            model: model.to_string(),
+            timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+pub fn litellm_url() -> String {
+    std::env::var("HUMANIFY_E2E_LITELLM_URL")
+        .unwrap_or_else(|_| "http://localhost:4000/v1".to_string())
 }
 
 pub async fn judge_with(cfg: &JudgeConfig, code: &str) -> anyhow::Result<String> {
@@ -320,6 +335,11 @@ impl HumanifyCmdBuilder {
 
     pub fn requesty(mut self) -> Self {
         self.subcommand = "requesty".to_string();
+        self
+    }
+
+    pub fn litellm(mut self) -> Self {
+        self.subcommand = "litellm".to_string();
         self
     }
 

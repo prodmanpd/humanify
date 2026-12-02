@@ -1,0 +1,50 @@
+name: E2E LiteLLM
+
+on:
+  pull_request:
+    types: [labeled, opened, synchronize, reopened]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'test-litellm')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Start LiteLLM proxy
+        run: |
+          cat > "$RUNNER_TEMP/litellm.yaml" <<'YAML'
+          model_list:
+            - model_name: humanify-e2e
+              litellm_params:
+                model: openai/gpt-6.1-terra
+                api_key: os.environ/OPENAI_API_KEY
+          YAML
+          docker run -d --name litellm -p 4000:4000 \
+            -e OPENAI_API_KEY -e LITELLM_MASTER_KEY \
+            -v "$RUNNER_TEMP/litellm.yaml:/app/config.yaml" \
+            ghcr.io/berriai/litellm:main-stable --config /app/config.yaml
+          for _ in $(seq 60); do
+            curl -fsS http://localhost:4000/health/liveliness > /dev/null && exit 0
+            sleep 2
+          done
+          docker logs litellm
+          exit 1
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          LITELLM_MASTER_KEY: sk-humanify-e2e
+
+      - name: e2e
+        run: cargo test --test e2e_litellm -- --ignored --nocapture
+        env:
+          LITELLM_API_KEY: sk-humanify-e2e

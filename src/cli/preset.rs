@@ -41,6 +41,19 @@ pub struct PresetDefaults {
     pub timeout_seconds: u64,
 }
 
+/// What a preset learned about the model before the run, e.g. from a gateway's
+/// model list. `Some(false)` drops the JSON strategy that needs the feature from
+/// the default ladder; `None` keeps it and lets the ladder probe as usual.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModelHints {
+    /// Whether the model takes `response_format: json_schema`.
+    pub response_schema: Option<bool>,
+    /// Whether the model takes a forced tool call.
+    pub tool_calls: Option<bool>,
+    /// The model was picked from the provider's list, not given on the command line.
+    pub discovered: bool,
+}
+
 /// Generic args carrier for all presets.
 pub struct PresetArgs {
     pub input: String,
@@ -74,7 +87,12 @@ pub fn validate_json_mode_for_provider(mode: &JsonMode, kind: ProviderKind) -> R
 
 /// Drives the full pipeline for any preset. Returns process exit code (0 / 1 / 2 / 64).
 pub fn run_preset(args: PresetArgs, defaults: PresetDefaults) -> i32 {
-    let model_from_cli = args.model.is_some();
+    run_preset_with_hints(args, defaults, ModelHints::default())
+}
+
+/// `run_preset` for a preset that knows which JSON features the model has.
+pub fn run_preset_with_hints(args: PresetArgs, defaults: PresetDefaults, hints: ModelHints) -> i32 {
+    let model_from_cli = args.model.is_some() && !hints.discovered;
     let api_key_from_cli = args.api_key.is_some();
     let base_url_from_cli = args.base_url.is_some();
     let context_size_from_cli = args.context_size.is_some();
@@ -128,6 +146,7 @@ pub fn run_preset(args: PresetArgs, defaults: PresetDefaults) -> i32 {
                 timeout_from_cli,
             },
             timeout_seconds,
+            hints,
         );
     }
 
@@ -149,7 +168,7 @@ pub fn run_preset(args: PresetArgs, defaults: PresetDefaults) -> i32 {
 
     let timeout = std::time::Duration::from_secs(timeout_seconds);
     let client = HttpClient::with_timeout(timeout);
-    let ladder = Arc::new(build_ladder(client, &cfg, defaults.provider_kind));
+    let ladder = Arc::new(build_ladder(client, &cfg, defaults.provider_kind, hints));
     let mut renamer = LlmRenamer::new(Arc::clone(&ladder), rt.handle().clone());
     let mut observer = CliObserver::new(cfg.verbose, args.progress, Arc::clone(&ladder));
     let context_size = cfg.context_size;
@@ -198,6 +217,7 @@ fn print_verbose_config(
     defaults: PresetDefaults,
     sources: ConfigSources,
     timeout_seconds: u64,
+    hints: ModelHints,
 ) {
     let source = |from_cli| {
         if from_cli {
@@ -210,7 +230,11 @@ fn print_verbose_config(
     eprintln!(
         "* model: {} ({})",
         cfg.model,
-        source(sources.model_from_cli)
+        if hints.discovered {
+            "discovered"
+        } else {
+            source(sources.model_from_cli)
+        }
     );
     eprintln!(
         "* base URL: {} ({})",
@@ -227,6 +251,16 @@ fn print_verbose_config(
         cfg.json_mode.as_str(),
         source(sources.json_mode_from_cli)
     );
+    if cfg.json_mode == JsonMode::Ladder {
+        if hints.response_schema == Some(false) {
+            eprintln!(
+                "* skipping openai-json-schema: model does not support response_format json_schema"
+            );
+        }
+        if hints.tool_calls == Some(false) {
+            eprintln!("* skipping forced-tool-call: model does not support tool calls");
+        }
+    }
     eprintln!(
         "* context size: {} ({})",
         cfg.context_size,
@@ -382,9 +416,14 @@ fn render_progress(completed: usize, total: usize) -> String {
     format!("[{bar}] {completed}/{total} identifiers")
 }
 
-fn build_ladder(client: HttpClient, cfg: &PresetConfig, kind: ProviderKind) -> Ladder {
+fn build_ladder(
+    client: HttpClient,
+    cfg: &PresetConfig,
+    kind: ProviderKind,
+    hints: ModelHints,
+) -> Ladder {
     match cfg.json_mode {
-        JsonMode::Ladder => build_default_ladder(client, cfg, kind),
+        JsonMode::Ladder => build_default_ladder(client, cfg, kind, hints),
         JsonMode::OpenAIJsonSchema => Ladder::pinned(Arc::new(OpenAIJsonSchema::new(
             client,
             cfg.base_url.clone(),
@@ -422,28 +461,39 @@ pub(crate) fn build_default_ladder(
     client: HttpClient,
     cfg: &PresetConfig,
     kind: ProviderKind,
+    hints: ModelHints,
 ) -> Ladder {
     let strategies: Vec<Arc<dyn JsonStrategy>> = match kind {
-        ProviderKind::OpenAICompat => vec![
-            Arc::new(OpenAIJsonSchema::new(
-                client.clone(),
-                cfg.base_url.clone(),
-                cfg.api_key.clone(),
-                cfg.model.clone(),
-            )),
-            Arc::new(ForcedToolCall::new(
-                client.clone(),
-                cfg.base_url.clone(),
-                cfg.api_key.clone(),
-                cfg.model.clone(),
-            )),
-            Arc::new(PromptToJson::new(
+        // A strategy the model is known not to support is left out rather than
+        // probed: some backends answer it with prose or an error the ladder
+        // can't recognise as NotSupported, which fails the rename instead of
+        // falling through. Prompt needs nothing from the model, so it stays.
+        ProviderKind::OpenAICompat => {
+            let mut strategies: Vec<Arc<dyn JsonStrategy>> = Vec::new();
+            if hints.response_schema != Some(false) {
+                strategies.push(Arc::new(OpenAIJsonSchema::new(
+                    client.clone(),
+                    cfg.base_url.clone(),
+                    cfg.api_key.clone(),
+                    cfg.model.clone(),
+                )));
+            }
+            if hints.tool_calls != Some(false) {
+                strategies.push(Arc::new(ForcedToolCall::new(
+                    client.clone(),
+                    cfg.base_url.clone(),
+                    cfg.api_key.clone(),
+                    cfg.model.clone(),
+                )));
+            }
+            strategies.push(Arc::new(PromptToJson::new(
                 client,
                 cfg.base_url.clone(),
                 cfg.api_key.clone(),
                 cfg.model.clone(),
-            )),
-        ],
+            )));
+            strategies
+        }
         // AnthropicNativeJsonSchema uses a beta API whose response shape we
         // haven't validated against a live call — its parser frequently rejects
         // real responses as "no JSON block in content", and the ladder cannot
@@ -771,8 +821,53 @@ mod tests {
             HttpClient::new(),
             &anthropic_preset_cfg(),
             ProviderKind::Anthropic,
+            ModelHints::default(),
         );
         assert_eq!(ladder.strategy_count(), 1);
+    }
+
+    // --- OpenAI-compatible default ladder and model hints ---
+
+    fn openai_compat_ladder(hints: ModelHints) -> Ladder {
+        let cfg = PresetConfig {
+            base_url: "http://localhost:4000/v1".to_string(),
+            model: "m".to_string(),
+            ..anthropic_preset_cfg()
+        };
+        build_default_ladder(HttpClient::new(), &cfg, ProviderKind::OpenAICompat, hints)
+    }
+
+    #[test]
+    fn unknown_model_features_keep_the_full_ladder() {
+        assert_eq!(
+            openai_compat_ladder(ModelHints::default()).strategy_count(),
+            3
+        );
+        let supported = ModelHints {
+            response_schema: Some(true),
+            tool_calls: Some(true),
+            discovered: false,
+        };
+        assert_eq!(openai_compat_ladder(supported).strategy_count(), 3);
+    }
+
+    #[test]
+    fn model_without_json_schema_starts_at_tool_call() {
+        let hints = ModelHints {
+            response_schema: Some(false),
+            ..ModelHints::default()
+        };
+        assert_eq!(openai_compat_ladder(hints).strategy_count(), 2);
+    }
+
+    #[test]
+    fn model_without_json_schema_or_tools_uses_prompt_only() {
+        let hints = ModelHints {
+            response_schema: Some(false),
+            tool_calls: Some(false),
+            discovered: false,
+        };
+        assert_eq!(openai_compat_ladder(hints).strategy_count(), 1);
     }
 
     #[test]

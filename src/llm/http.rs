@@ -69,6 +69,61 @@ impl HttpClient {
     }
 }
 
+impl HttpClient {
+    /// GET `url` and parse its JSON body. Used for listing endpoints such as a
+    /// gateway's model list; the error keeps the HTTP status when the server
+    /// answered, so callers can tell a refusal from an unreachable host.
+    pub async fn get_json(&self, url: &str, api_key: Option<&str>) -> Result<Value, GetError> {
+        let mut request = self
+            .inner
+            .get(url)
+            .header(
+                "User-Agent",
+                concat!("humanify/", env!("CARGO_PKG_VERSION")),
+            )
+            .header("Accept", "application/json");
+
+        if let Some(key) = api_key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+
+        let response = request.send().await.map_err(|e| GetError {
+            status: None,
+            message: e.to_string(),
+        })?;
+
+        let status = response.status().as_u16();
+        let body_text = response.text().await.map_err(|e| GetError {
+            status: Some(status),
+            message: e.to_string(),
+        })?;
+
+        if !(200..300).contains(&status) {
+            return Err(GetError {
+                status: Some(status),
+                message: format!("http {status}: {body_text}"),
+            });
+        }
+        serde_json::from_str(&body_text).map_err(|e| GetError {
+            status: Some(status),
+            message: format!("response was not valid JSON: {e}"),
+        })
+    }
+}
+
+/// A failed `HttpClient::get_json`. `status` is `None` when no response came back.
+#[derive(Debug)]
+pub struct GetError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl std::fmt::Display for GetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 impl Default for HttpClient {
     fn default() -> Self {
         Self::new()
